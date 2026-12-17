@@ -610,11 +610,16 @@ export async function handleOps(request, env, ctx = {}, deps = {}) {
         // Idempotent approve: a valid receipt for this gate means the click already
         // landed, so return its evidence without re-signing or re-ticking. A record
         // in the gate's failure status is a deliberate re-authorization and proceeds.
+        const detail = mapDraftDetail(page);
         const existing = await readSignedReceipt(env, pageId, gate);
-        if (existing && !isReauthorization(gate, mapDraftDetail(page).status)) {
+        if (existing && !isReauthorization(gate, detail.status)) {
           const evidence = await readEvidence(env, gate, pageId) || evidenceFromReceipt(existing);
           return json({ ok: true, pageId, alreadyApproved: true, evidence, message: 'Already approved' });
         }
+        // n8n drafts only pending records with an empty Blog Draft property.
+        // Gate 1 advances pending records that already have a draft.
+        const advanceDraft = gate === 1 && detail.status === S.pendingReview && detail.blogDraft.trim() !== '';
+        if (advanceDraft) changes = { ...changes, ...statusPatchBody(S.draftReview) };
         const payload = gate === 2 ? await readPublishPayload(client, page) : undefined;
         if (payload) {
           const { score } = computeSeoScore(readSeoFields(page.properties || {}, payload.content));
@@ -625,8 +630,9 @@ export async function handleOps(request, env, ctx = {}, deps = {}) {
         const receipt = await signReceipt(env.OPS_RECEIPT_KEY, {
           pageId, gate, approver: auth.email, contentHash, issuedAt,
         });
-        const auditAction = `${action} (receipt ${receipt.signature.slice(0, 8)})`;
-        const properties = withAudit(mapDraftDetail(page), actor, auditAction, changes, body.note, issuedAt);
+        let auditAction = `${action} (receipt ${receipt.signature.slice(0, 8)})`;
+        if (advanceDraft) auditAction += ` — ${detail.status} → ${S.draftReview}`;
+        const properties = withAudit(detail, actor, auditAction, changes, body.note, issuedAt);
         await client.patch(pageId, properties);
         await env.AGENT_STATE.put(receiptKey(pageId, gate), JSON.stringify(receipt));
         const evidence = buildEvidence({ gate, pageId, approver: auth.email, approvedAt: issuedAt });

@@ -3,7 +3,7 @@ import test from 'node:test';
 import worker from '../src/index.js';
 import { handleOps } from '../src/ops/router.js';
 import { recordContentHash, verifyRecordReceipt } from '../src/ops/receipts.js';
-import { CATALOG_PROPERTIES as P } from '../src/utils/content-catalog.js';
+import { CATALOG_PROPERTIES as P, CATALOG_STATUS as S } from '../src/utils/content-catalog.js';
 import { hashPublishPayload, receiptKey, signReceipt, verifyReceipt } from '../src/utils/ops-receipts.js';
 
 const pageId = crypto.randomUUID();
@@ -67,6 +67,26 @@ test('HMAC round trip binds every receipt field and uses native fixed-length ver
   assert.equal(await verifyReceipt('', receipt, pageId, 1), false);
   await assert.rejects(signReceipt('', target), /Cannot issue receipt/);
 });
+
+for (const [scenario, status, blogDraft, advances] of [
+  ['pending with a draft', S.pendingReview, rich(draft), true],
+  ['pending with no draft', S.pendingReview, { rich_text: [] }, false],
+  ['pending with whitespace only', S.pendingReview, rich('   '), false],
+  ['failed transcription with a draft', S.transcriptionFailed, rich(draft), false],
+]) {
+  test(`gate 1 status patch when ${scenario}`, async t => {
+    const { page, client, action } = fixture(t);
+    page.properties[P.status] = { status: { name: status } };
+    page.properties[P.blogDraft] = blogDraft;
+    assert.equal((await action('approve-transcription')).status, 200);
+    assert.equal(client.retrieve.mock.callCount(), 1);
+    const patch = client.patch.mock.calls[0].arguments[1];
+    if (advances) assert.deepEqual(patch[P.status], { status: { name: S.draftReview } });
+    else assert.equal(Object.hasOwn(patch, P.status), false);
+    const audit = patch[P.reviewAuditLog].rich_text.map(chunk => chunk.text.content).join('');
+    assert.equal(audit.includes(`${S.pendingReview} → ${S.draftReview}`), advances);
+  });
+}
 
 test('approval signs the snapshot and preserves the checkbox and receipt audit', async t => {
   const { env, page, client, action, entries } = fixture(t);
