@@ -59,8 +59,8 @@ PROMETHEUS_TIMEOUT_MS = "5000"
 GRAFANA_BASE_URL = "https://grafana.techfusionreport.com"
 
 [triggers]
-# Crons paused until /ops receipt gates are live. Re-enable in the gate PR.
-crons = []
+# Publish poller only. Discovery (0 */6), cache clear and monthly snapshot stay off by decision 2026-12-08.
+crons = ["*/30 * * * *"]
 
 [env.preview]
 name = "techfusion-api-preview"
@@ -115,7 +115,7 @@ WEBSITE_REPO_NAME = "Website-preview"
 WEBSITE_REPO_BRANCH = "main"
 
 [env.preview.triggers]
-crons = []
+crons = ["*/30 * * * *"]
 
 [env.preview.assets]
 directory = "./ops"
