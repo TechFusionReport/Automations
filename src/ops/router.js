@@ -44,9 +44,81 @@ async function getSecrets(env) {
 }
 
 // ── read views ───────────────────────────────────────────────────────────────
-async function listQueue(client, dbId) {
-  const data = await client.query(dbId, queryBody({ status: S.pendingReview, sorts: SORT_CREATED_ASC, pageSize: 50 }));
+const SORT_CREATED_DESC = [{ timestamp: 'created_time', direction: 'descending' }];
+const ERROR_STATUSES = [S.errors, S.transcriptionFailed, S.publishFailed, S.needsReReview, S.rejected];
+const PAGE_ID = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+
+function readFilters(params, finder) {
+  const allowed = finder ? ['q'] : ['q', 'sort', 'source', 'cursor'];
+  for (const key of params.keys()) {
+    if (!allowed.includes(key) || params.getAll(key).length !== 1) return null;
+  }
+  const title = params.get('q')?.trim();
+  const sort = params.get('sort') ?? 'newest';
+  const source = params.get('source')?.trim();
+  const cursor = params.get('cursor');
+  if ((finder || params.has('q')) && (!title || title.length > 200)) return null;
+  if (!['newest', 'oldest'].includes(sort) || (cursor !== null && !PAGE_ID.test(cursor))) return null;
+  if (params.has('source') && (!source || source.length > 200)) return null;
+  return { title, source, cursor, sorts: sort === 'oldest' ? SORT_CREATED_ASC : SORT_CREATED_DESC };
+}
+
+async function listQueue(client, dbId, filters) {
+  const data = await client.query(dbId, queryBody({ status: S.pendingReview, pageSize: 50, ...filters }));
   const items = (data.results || []).map(mapQueueItem);
+  return { items, count: items.length, nextCursor: data.has_more ? data.next_cursor : null, hasMore: Boolean(data.has_more) };
+}
+
+function notionId(title) {
+  if (PAGE_ID.test(title)) return title;
+  if (!URL.canParse(title)) return null;
+  const url = new URL(title);
+  if (url.protocol !== 'https:' || !/(^|\.)notion\.(so|site|com)$/.test(url.hostname)) return null;
+  const slug = url.pathname.split('/').filter(Boolean).pop() || '';
+  const id = url.searchParams.get('p') || (PAGE_ID.test(slug) ? slug : slug.split('-').pop());
+  return PAGE_ID.test(id) ? id : null;
+}
+
+function searchItem(page) {
+  const draft = mapDraftItem(page);
+  const { status, seoScore, createdTime } = draft;
+  let view = null;
+  let item = draft;
+  if (status === S.pendingReview) {
+    view = 'queue';
+    item = mapQueueItem(page);
+  } else if ([S.draftGenerated, S.draftReview, S.draftApproval].includes(status)) {
+    view = 'drafts';
+  } else if (status === S.publishedToGithub) {
+    view = 'published';
+    item = mapArchiveItem(page);
+  } else if (ERROR_STATUSES.includes(status)) {
+    view = 'errors';
+    item = mapErrorItem(page);
+  } else {
+    item = { id: draft.id, title: draft.title, notionUrl: draft.notionUrl };
+  }
+  return { ...item, status, seoScore, createdTime, view };
+}
+
+async function searchRecords(client, dbId, title) {
+  const id = notionId(title);
+  let pages;
+  if (id) {
+    let page;
+    try {
+      page = await client.retrieve(id);
+    } catch (error) {
+      if (error.status === 404) return { items: [], count: 0 };
+      throw error;
+    }
+    const parent = page.parent?.database_id;
+    pages = parent && normalizePageId(parent) === normalizePageId(dbId) && !page.archived ? [page] : [];
+  } else {
+    const data = await client.query(dbId, queryBody({ title, sorts: SORT_CREATED_DESC, pageSize: 25 }));
+    pages = data.results || [];
+  }
+  const items = pages.map(searchItem);
   return { items, count: items.length };
 }
 
@@ -78,7 +150,7 @@ async function listDrafts(client, dbId, cursor, filters = {}) {
 
 async function listErrors(client, dbId, pageSize = 50) {
   const data = await client.query(dbId, queryBody({
-    statuses: [S.errors, S.transcriptionFailed, S.publishFailed, S.needsReReview, S.rejected],
+    statuses: ERROR_STATUSES,
     pageSize,
   }));
   const items = (data.results || []).map(mapErrorItem);
@@ -479,7 +551,14 @@ export async function handleOps(request, env, ctx = {}, deps = {}) {
         case '/attention': return json(await listActionQueue(env, secrets, client, dbId, now, deps));
         case '/observability': return json(await (deps.observability || buildObservability)(env, secrets, { now }));
         case '/legacy-monitoring': return json(await (deps.legacyMonitoring || buildLegacyMonitoring)(env, secrets, { now }));
-        case '/queue': return json(await listQueue(client, dbId));
+        case '/sources': return json({ sources: await client.sources(dbId) });
+        case '/queue':
+        case '/search': {
+          const finder = sub === '/search';
+          const filters = readFilters(url.searchParams, finder);
+          if (!filters) return json({ error: 'Invalid search parameters' }, 400);
+          return json(finder ? await searchRecords(client, dbId, filters.title) : await listQueue(client, dbId, filters));
+        }
         case '/drafts': return json(await listDrafts(client, dbId, url.searchParams.get('cursor'), {
           title: url.searchParams.get('q') || '',
           category: url.searchParams.get('category') || '',

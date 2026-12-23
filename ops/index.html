@@ -22,6 +22,7 @@
         <a href="#" class="nav-item" data-view="queue">Review Queue <span class="badge-count" id="badge-queue">0</span></a>
         <a href="#" class="nav-item" data-view="drafts">Draft Review <span class="badge-count" id="badge-drafts">0</span></a>
         <a href="#" class="nav-item" data-view="board">Content Catalog</a>
+        <a href="#" class="nav-item" data-view="published">Published</a>
         <a href="#" class="nav-item" data-view="errors">Errors <span class="badge-count" id="badge-errors">0</span></a>
         <template id="editorial-site-link"></template>
         <div class="nav-group">Operations</div>
@@ -40,6 +41,14 @@
       <div class="sys"><span class="dot"></span> TechFusion OS · Access-gated</div>
     </aside>
     <main class="main">
+      <header>
+        <form id="finder" class="review-tools">
+          <input type="search" name="q" placeholder="Find record by title, Notion link or ID" aria-label="Find record" maxlength="200" required>
+          <button class="btn ghost">Find record</button>
+        </form>
+        <div id="matches" aria-live="polite"></div>
+      </header>
+      <section id="view-published" class="view"></section>
       <section id="view-dashboard" class="view"></section>
       <section id="view-infrastructure" class="view"></section>
       <section id="view-queue" class="view"></section>
