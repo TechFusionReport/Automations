@@ -189,9 +189,16 @@ export function notionClient(token, { fetchImpl = fetch } = {}) {
     if (res.ok) return res.json();
     let msg;
     try { msg = (await res.json())?.message; } catch { msg = null; }
-    throw new Error(`Notion ${label} failed (${res.status}): ${msg || 'unknown error'}`);
+    const error = new Error(`Notion ${label} failed (${res.status}): ${msg || 'unknown error'}`);
+    error.status = res.status;
+    throw error;
   }
   return {
+    async sources(dbId) {
+      const res = await fetchImpl(`https://api.notion.com/v1/databases/${dbId}`, { headers });
+      const schema = await readOrThrow(res, 'catalog');
+      return (schema.properties?.[P.source]?.multi_select?.options || []).map(option => option.name);
+    },
     async query(dbId, body) {
       const res = await fetchImpl(`https://api.notion.com/v1/databases/${dbId}/query`, {
         method: 'POST', headers, body: JSON.stringify(body || {}),
