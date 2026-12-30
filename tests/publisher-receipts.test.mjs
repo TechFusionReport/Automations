@@ -4,11 +4,14 @@ import { PublisherPoller } from '../src/agents/publisher-poller.js';
 import { AI_ASSISTED_LABEL, PublishingAgent } from '../src/agents/publishing.js';
 import { recordContentHash } from '../src/ops/receipts.js';
 import { CATALOG_PROPERTIES as P, CATALOG_STATUS as S } from '../src/utils/content-catalog.js';
-import { receiptKey, signReceipt } from '../src/utils/ops-receipts.js';
+import { hashPublishPayload, receiptKey, signReceipt } from '../src/utils/ops-receipts.js';
 import worker from '../src/index.js';
 
 const now = Date.UTC(2026, 0, 4);
-const template = `<!doctype html><script type="application/ld+json">{}</script>
+const template = `<!doctype html><title>{{TITLE}}</title>
+<meta property="og:title" content="{{TITLE}}">
+<meta name="twitter:title" content="{{TITLE}}">
+<h1>{{TITLE}}</h1><script type="application/ld+json">{}</script>
 <article class="article-shell article-template-shell">
 <figure class="article-hero-media"></figure><figure class="article-inline-art"></figure>
 <aside class="tldr-box">{{TLDR}}</aside>
@@ -195,6 +198,48 @@ for (const binding of ['OPS_RECEIPT_KEY', 'AGENT_STATE']) {
   });
 }
 
+function headlines(html) {
+  return {
+    h1: html.match(/<h1>(.*?)<\/h1>/)[1],
+    title: html.match(/<title>(.*?)<\/title>/)[1],
+    og: html.match(/property="og:title" content="([^"]*)"/)[1],
+    twitter: html.match(/name="twitter:title" content="([^"]*)"/)[1],
+    schema: JSON.parse(html.match(/<script type="application\/ld\+json">(.*?)<\/script>/s)[1]).headline,
+  };
+}
+
+test('SEO title drives article, index and PR headlines', async t => {
+  const f = fixture(t);
+  await f.approve(1, 2);
+  assert.equal((await f.run()).processed, 1);
+  const [article, index] = f.gh.trees[0];
+  const [post] = JSON.parse(index.content);
+  const pr = f.gh.writes.find(w => w.endpoint === '/pulls');
+  const title = seoCopy(55);
+  assert.deepEqual({
+    ...headlines(article.content), listing: post.title, seoTitle: post.seoTitle, pr: pr.body.title,
+  }, {
+    h1: title, title, og: title, twitter: title, schema: title,
+    listing: title, seoTitle: title, pr: `Publish: ${title}`,
+  });
+});
+
+test('empty SEO title falls back to the record title', async () => {
+  const agent = new PublishingAgent({});
+  const title = 'Sample article';
+  const metadata = { date: '2026-01-04', title, seoTitle: '', slug: 'sample', category: 'Technology' };
+  assert.deepEqual(headlines(agent.convertToHTML('Body', metadata, template)),
+    { h1: title, title, og: title, twitter: title, schema: title });
+  const [post] = JSON.parse(await agent.buildPostsJson(metadata, null, {}, []));
+  assert.equal(post.title, title);
+  assert.equal(post.seoTitle, '');
+});
+
+test('gate 2 payload hash preserves both titles', async () => {
+  const payload = { title: 'Raw video', seoTitle: 'Article headline', seoSlug: 'sample', content: 'Reviewed draft' };
+  assert.equal(await hashPublishPayload(payload), '5cbf6be462fd33bcfe891dc54b9c76e26c7901e7529c32a478b245e55e2da63d');
+});
+
 for (const target of [{}, {
   WEBSITE_REPO_OWNER: 'example-owner', WEBSITE_REPO_NAME: 'example-preview', WEBSITE_REPO_BRANCH: 'release/preview',
 }]) {
@@ -206,12 +251,15 @@ for (const target of [{}, {
     assert.deepEqual(f.patches[0], { [P.seoScore]: { number: 100 } });
     assert.equal(f.page.properties[P.publishedToGithub].checkbox, true);
     assert.equal(f.page.properties[P.status].status.name, S.publishedToGithub);
-    assert.ok(f.page.properties[P.publishedUrl].url.startsWith(`https://github.com/${f.repo}/blob/${f.branch}/`));
+    const live = 'https://www.techfusionreport.com/_posts/2026-01-04-sample.html';
+    const props = f.page.properties;
+    assert.deepEqual([props[P.canonicalUrl].url, props[P.publishedUrl].url, props[P.publishPrUrl].url],
+      [live, live, f.gh.pr.html_url]);
     assert.ok(f.log.mock.calls.some(call => String(call.arguments[0]).includes(`${f.repo}@${f.branch}`)));
     assert.equal(f.gh.trees[0][0].content.split(AI_ASSISTED_LABEL).length - 1, 1);
-    const writes = f.gh.writes.length;
+    const calls = f.calls.length;
     assert.equal((await f.run()).skipped, 1);
-    assert.equal(f.gh.writes.length, writes);
+    assert.equal(f.calls.length, calls);
   });
 }
 
