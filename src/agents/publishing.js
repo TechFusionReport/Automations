@@ -5,6 +5,7 @@ import { normalizePageId } from '../utils/ops-receipts.js';
 
 export const AI_ASSISTED_LABEL = 'AI-assisted: drafted by AI from the source material, then reviewed and approved by a human editor before publishing. <a href="/how-tfr-is-made.html">How TFR is made</a>';
 const ARTICLE_PATH = /^_posts\/(\d{4}-\d{2}-\d{2})-[a-z0-9-]+\.html$/;
+const displayTitle = metadata => metadata.seoTitle || metadata.title;
 
 const SUMMARY_ENTITIES = {
   '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'", '&#039;': "'", '&#39;': "'", '&nbsp;': ' ',
@@ -124,7 +125,7 @@ export class PublishingAgent {
     const prRes = await fetch(`${base}/pulls`, {
       method: 'POST', headers,
       body: JSON.stringify({
-        title: `Publish: ${metadata.title}`, head: branch, base: this.repoBranch,
+        title: `Publish: ${displayTitle(metadata)}`, head: branch, base: this.repoBranch,
         body: [
           `Automated publish for a TechFusion Report Content Catalog v2 record.`, ``,
           `Website target: ${this.repoTarget}`,
@@ -206,7 +207,7 @@ export class PublishingAgent {
     const newSlug = `${metadata.date}-${metadata.slug}`;
     const posts = (targetPosts ?? await this.readPostsJson(baseSha, secrets)).filter(p => p.slug !== newSlug);
     posts.unshift({
-      title: metadata.title, seoTitle: metadata.seoTitle, slug: newSlug, date: metadata.date,
+      title: displayTitle(metadata), seoTitle: metadata.seoTitle, slug: newSlug, date: metadata.date,
       category: metadata.category, subcategory: metadata.subcategory,
       readTime: `${this.estimateReadingTime(metadata.content || '')} min read`,
       excerpt: metadata.description || '', thumbnail: metadata.image || '', image: metadata.image || '',
@@ -216,7 +217,7 @@ export class PublishingAgent {
     return JSON.stringify(posts, null, 2);
   }
 
-  async markPublished(pageId, githubUrl, canonicalUrl, date, secrets) {
+  async markPublished(pageId, prUrl, canonicalUrl, date, secrets) {
     const token = secrets.notion_token || this.env.NOTION_TOKEN;
     const response = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
       method: 'PATCH',
@@ -224,11 +225,11 @@ export class PublishingAgent {
       body: JSON.stringify({
         properties: {
           [CATALOG_PROPERTIES.status]: { status: { name: CATALOG_STATUS.publishedToGithub } },
-          [CATALOG_PROPERTIES.publishedUrl]: { url: githubUrl },
+          [CATALOG_PROPERTIES.publishedUrl]: { url: canonicalUrl },
           [CATALOG_PROPERTIES.canonicalUrl]: { url: canonicalUrl },
           [CATALOG_PROPERTIES.publishedToGithub]: { checkbox: true },
           [CATALOG_PROPERTIES.publishedDate]: { date: { start: date } },
-          [CATALOG_PROPERTIES.publishPrUrl]: { url: null },
+          [CATALOG_PROPERTIES.publishPrUrl]: { url: prUrl },
           [CATALOG_PROPERTIES.lastError]: { rich_text: [] }
         }
       })
@@ -295,9 +296,8 @@ export class PublishingAgent {
     }
     if (!merged) return { awaitingMerge: true };
 
-    const githubUrl = `https://github.com/${this.repo}/blob/${this.refPath(this.repoBranch)}/${path}`;
     const canonicalUrl = `https://www.techfusionreport.com/${path}`;
-    await this.markPublished(pageId, githubUrl, canonicalUrl, pathMatch[1], secrets);
+    await this.markPublished(pageId, pr.html_url, canonicalUrl, pathMatch[1], secrets);
     return { processed: true };
   }
 
@@ -552,8 +552,8 @@ export class PublishingAgent {
       month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC'
     });
     const fields = {
-      SEO_TITLE: metadata.seoTitle || metadata.title,
-      TITLE: metadata.title, META_DESCRIPTION: metadata.description || '', SLUG: datedSlug,
+      SEO_TITLE: displayTitle(metadata),
+      TITLE: displayTitle(metadata), META_DESCRIPTION: metadata.description || '', SLUG: datedSlug,
       IMAGE: image, IMAGE_ALT: metadata.imageAltText || metadata.title,
       IMAGE_CAPTION: metadata.imageCaption || '', CATEGORY: category, CATEGORY_SLUG: categorySlug,
       SUBCATEGORY: metadata.subcategory || '', TAGS: (metadata.tags || []).join(', '),
@@ -636,7 +636,7 @@ export class PublishingAgent {
     return {
       '@context': 'https://schema.org',
       '@type': type,
-      headline: metadata.title,
+      headline: displayTitle(metadata),
       description: metadata.description || '',
       datePublished: metadata.date,
       dateModified: metadata.updatedDate || metadata.date,
