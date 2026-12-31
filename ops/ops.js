@@ -180,6 +180,22 @@ export function approvalText(evidence, format = (date) => date.toLocaleString())
   return `Approved ${when} by ${evidence?.approver || 'unknown'}`;
 }
 
+export function selectRecord(items, cursor, record) {
+  const selected = items.findIndex(item => item.id === record.id);
+  if (selected < 0) return { items: [record], selected: 0, nextCursor: null, hasMore: false };
+  const updated = items.slice();
+  updated[selected] = record;
+  return { items: updated, selected, nextCursor: cursor, hasMore: Boolean(cursor) };
+}
+
+export function queuePath({ sort = 'newest', q, source }, cursor) {
+  const params = new URLSearchParams({ sort });
+  if (q?.trim()) params.set('q', q.trim());
+  if (source) params.set('source', source);
+  if (cursor) params.set('cursor', cursor);
+  return '/queue?' + params;
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Everything below runs only in the browser.
 // ═════════════════════════════════════════════════════════════════════════════
@@ -193,6 +209,9 @@ if (typeof document !== 'undefined') {
     observability: null,
     attention: null,
     queue: [],
+    queueQuery: { sort: 'newest' },
+    queueCursor: null,
+    sources: [],
     drafts: [],
     draftDetails: {},
     draftDetailLoading: null,
@@ -249,16 +268,17 @@ if (typeof document !== 'undefined') {
 
   // ── navigation ─────────────────────────────────────────────────────────────
   /** Activates a dashboard view and loads its current data. */
-  function switchView(name) {
+  function switchView(name, record) {
     document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
     document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('current', n.dataset.view === name));
     view(name)?.classList.add('active');
     if (name === 'dashboard') loadDashboard();
     if (name === 'infrastructure') loadInfrastructure();
-    if (name === 'queue') loadQueue();
-    if (name === 'drafts') loadDrafts();
+    if (name === 'queue') loadQueue(record);
+    if (name === 'drafts') loadDrafts(record);
     if (name === 'board') loadBoard();
-    if (name === 'errors') loadErrors();
+    if (name === 'errors') loadErrors(record);
+    if (name === 'published') loadPublished(record);
   }
 
   /** Refreshes navigation badges from the cached overview response. */
@@ -552,32 +572,69 @@ if (typeof document !== 'undefined') {
 
   // ── review queue (Gate 1) ───────────────────────────────────────────────────
   /** Loads the transcription approval queue from Notion through the Worker. */
-  async function loadQueue() {
+  let queueRequest = 0;
+  async function loadQueue(record, append = false) {
+    const request = ++queueRequest;
     const root = view('queue');
-    root.innerHTML = `<div class="split"><div class="list-pane">${loading('Loading queue…')}</div><div class="detail-pane"></div></div>`;
+    if (append) {
+      $('[data-more-queue]', root).disabled = true;
+    } else {
+      root.innerHTML = `<div class="split"><div class="list-pane">${loading('Loading queue…')}</div><div class="detail-pane"></div></div>`;
+    }
     try {
-      const [data] = await Promise.all([api('/queue'), loadApprovals()]);
-      state.queue = data.items;
+      const [data, catalog] = await Promise.all([
+        record ? selectRecord(state.queue, state.queueCursor, record)
+          : api(queuePath(state.queueQuery, append && state.queueCursor)),
+        state.sources.length ? null : api('/sources').catch(() => null),
+        append ? null : loadApprovals(),
+      ]);
+      if (request !== queueRequest) return;
+      if (catalog) state.sources = catalog.sources;
+      if (append) {
+        const seen = new Set(state.queue.map(item => item.id));
+        state.queue.push(...data.items.filter(item => !seen.has(item.id)));
+      } else {
+        state.queue = data.items;
+        state.selectedQueue = state.queue.length ? (data.selected ?? 0) : null;
+      }
+      state.queueCursor = data.hasMore ? data.nextCursor : null;
       renderQueue();
     } catch (e) {
-      $('.list-pane', root).innerHTML = errorState(e.message);
+      if (request !== queueRequest) return;
+      if (append) {
+        $('[data-more-queue]', root).disabled = false;
+        toast(e.message, true);
+      } else $('.list-pane', root).innerHTML = errorState(e.message);
     }
   }
-
-  /** Renders the Gate 1 review list and selects a default record. */
 
   function renderQueue() {
     const root = view('queue');
     const listPane = $('.list-pane', root);
-    const recent = recentApprovedSection(1, 'Approve for Transcription');
-    if (!state.queue.length) { listPane.innerHTML = empty('Queue clear — nothing pending review.') + recent; $('.detail-pane', root).innerHTML = ''; return; }
-    listPane.innerHTML = state.queue.map((it, i) => `
-      <button class="row ${i === state.selectedQueue ? 'sel' : ''}" data-i="${i}">
+    const query = state.queueQuery;
+    const tools = `<form class="review-tools" id="queue-filter">
+      <input type="search" name="q" maxlength="200" value="${escapeHtml(query.q)}" placeholder="Search title" aria-label="Search title">
+      <select name="sort" aria-label="Sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select>
+      <select name="source" aria-label="Source"><option value="">All sources</option>
+        ${state.sources.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')}
+      </select>
+      <button class="btn ghost">Apply</button>
+    </form>`;
+    const rows = state.queue.map((it, i) => `
+      <button class="row ${i === state.selectedQueue ? 'sel' : ''}" data-i="${escapeHtml(i)}">
         <span class="row-title">${escapeHtml(it.title || 'Untitled')}</span>
         <span class="row-sub muted">${escapeHtml(it.category || '')}${it.subcategory ? ' · ' + escapeHtml(it.subcategory) : ''}</span>
-      </button>`).join('') + recent;
-    if (state.selectedQueue == null) state.selectedQueue = 0;
-    renderQueueDetail();
+      </button>`).join('');
+    const total = state.overview?.kpis?.gate1Backlog;
+    const progress = total == null ? `${state.queue.length} loaded` : `${state.queue.length} of ${total} total loaded`;
+    const more = state.queueCursor ? '<button class="btn ghost" data-more-queue>Load 50 More</button>' : '';
+    listPane.innerHTML = tools + (rows || empty('No matching records pending review.')) +
+      `<div class="actions bulk">${more}<span class="muted mono">${escapeHtml(progress)}</span></div>` +
+      recentApprovedSection(1, 'Approve for Transcription');
+    $('[name=sort]', listPane).value = query.sort;
+    $('[name=source]', listPane).value = query.source || '';
+    if (state.queue.length) renderQueueDetail();
+    else $('.detail-pane', root).innerHTML = '';
   }
 
   /** Renders the selected Gate 1 record and its source video. */
@@ -615,21 +672,26 @@ if (typeof document !== 'undefined') {
 
   /** Loads the first filtered page of records awaiting draft review. */
 
-  async function loadDrafts() {
+  let draftRequest = 0;
+  async function loadDrafts(record) {
+    const request = ++draftRequest;
     const root = view('drafts');
     state.draftDetails = {};
     state.draftDetailLoading = null;
     state.dirtyDraft = false;
     root.innerHTML = `<div class="split"><div class="list-pane">${loading('Loading drafts…')}</div><div class="detail-pane"></div></div>`;
     try {
-      const [data] = await Promise.all([api('/drafts' + draftParams()), loadApprovals()]);
+      const [data] = await Promise.all([record ? selectRecord(state.drafts, state.draftsCursor, record) : api('/drafts' + draftParams()), loadApprovals()]);
+      if (request !== draftRequest) return;
       state.drafts = data.items;
       state.draftsCursor = data.nextCursor || null;
       state.draftsHasMore = data.hasMore === true;
       state.draftsLoading = false;
-      state.selectedDraft = state.drafts.length ? 0 : null;
+      state.selectedDraft = state.drafts.length ? (data.selected ?? 0) : null;
       renderDrafts();
-    } catch (e) { $('.list-pane', root).innerHTML = errorState(e.message); }
+    } catch (e) {
+      if (request === draftRequest) $('.list-pane', root).innerHTML = errorState(e.message);
+    }
   }
 
   /** Derives a compact editorial risk indicator from a comparison report. */
@@ -673,13 +735,15 @@ if (typeof document !== 'undefined') {
 
   async function loadMoreDrafts() {
     if (state.draftsLoading || !state.draftsHasMore || !state.draftsCursor) return;
+    const request = draftRequest;
     state.draftsLoading = true;
     try {
       const data = await api('/drafts' + draftParams(state.draftsCursor));
+      if (request !== draftRequest) return;
       const seen = new Set(state.drafts.map(x => x.id));
       state.drafts.push(...data.items.filter(x => !seen.has(x.id)));
       state.draftsCursor = data.nextCursor || null; state.draftsHasMore = data.hasMore === true;
-    } catch (e) { alert(e.message); } finally { state.draftsLoading = false; renderDrafts(); }
+    } catch (e) { alert(e.message); } finally { if (request === draftRequest) { state.draftsLoading = false; renderDrafts(); } }
   }
 
   /** Loads the transcript, draft, comparison, notes, and audit data for one record. */
@@ -737,12 +801,24 @@ if (typeof document !== 'undefined') {
   }
 
   // ── errors ─────────────────────────────────────────────────────────────────
+  async function loadPublished(record) {
+    const root = view('published');
+    root.innerHTML = loading('Loading published records…');
+    try {
+      const { items } = record ? { items: [record] } : await api('/archive');
+      root.innerHTML = '<h1>Published</h1>' + (items.map(item => `<div class="panel">
+        ${externalLink(item.publishedUrl || item.notionUrl, item.title || 'Untitled')}
+        <span class="muted">${escapeHtml(item.publishedDate)}</span>
+        ${externalLink(item.notionUrl, 'Open in Notion ↗')}</div>`).join('') || empty('No published records.'));
+    } catch (e) { root.innerHTML = errorState(e.message); }
+  }
+
   /** Loads and renders rejected records and automation errors. */
-  async function loadErrors() {
+  async function loadErrors(record) {
     const root = view('errors');
     root.innerHTML = loading('Loading errors…');
     try {
-      const data = await api('/errors');
+      const data = record ? { items: [record] } : await api('/errors');
       if (!data.items.length) { root.innerHTML = `<header class="page-head"><h1>Errors &amp; Exceptions</h1></header>${empty('No errors or rejections.')}`; return; }
       root.innerHTML = `<header class="page-head"><h1>Errors &amp; Exceptions</h1></header>
         <table class="tbl"><thead><tr><th>Title</th><th>Status</th><th>Last Error</th><th>Source</th></tr></thead>
@@ -853,6 +929,49 @@ if (typeof document !== 'undefined') {
 
   function init() {
     void loadEnvironment();
+    const matches = $('#matches');
+    let searchRequest = 0;
+    let results = [];
+    $('#finder').addEventListener('submit', async event => {
+      event.preventDefault();
+      const request = ++searchRequest;
+      const q = event.target.elements.q.value.trim();
+      if (!q) { matches.replaceChildren(); return; }
+      matches.innerHTML = loading('Finding records…');
+      try {
+        const data = await api('/search?' + new URLSearchParams({ q }));
+        if (request !== searchRequest) return;
+        results = data.items;
+        matches.innerHTML = results.map((item, index) => {
+          const title = item.title || 'Untitled';
+          const meta = `<span class="muted">${escapeHtml(item.status || 'No status')} · ${escapeHtml(timeAgo(item.createdTime))}</span>`;
+          return item.view
+            ? `<button class="row" data-match="${escapeHtml(index)}">${escapeHtml(title)} ${meta}</button>`
+            : `<div class="row">${externalLink(item.notionUrl, title)} ${meta}</div>`;
+        }).join('') || empty('No matching records.');
+      } catch (e) { if (request === searchRequest) matches.innerHTML = errorState(e.message); }
+    });
+    $('#finder').addEventListener('input', () => { searchRequest++; matches.replaceChildren(); });
+    matches.addEventListener('click', event => {
+      event.stopPropagation();
+      const button = event.target.closest('[data-match]');
+      if (!button || (state.dirtyDraft && !confirm('Discard unsaved draft changes?'))) return;
+      const record = results[button.dataset.match];
+      matches.replaceChildren();
+      state.dirtyDraft = false;
+      if (record.view === 'queue' && !state.queue.some(item => item.id === record.id)) state.queueQuery = { sort: 'newest' };
+      if (record.view === 'drafts' && !state.drafts.some(item => item.id === record.id)) state.draftQuery = { q: '', sort: 'oldest', featured: '' };
+      if (record.view === 'drafts') state.selectedDraftIds.clear();
+      switchView(record.view, record);
+    });
+    view('queue').addEventListener('submit', event => {
+      event.preventDefault();
+      const { q, sort, source } = event.target.elements;
+      state.queueQuery = { sort: sort.value };
+      if (q.value.trim()) state.queueQuery.q = q.value.trim();
+      if (source.value) state.queueQuery.source = source.value;
+      loadQueue();
+    });
     document.body.addEventListener('input', (ev) => {
       if (ev.target.id === 'draft-editor') {
         state.dirtyDraft = true;
@@ -873,6 +992,7 @@ if (typeof document !== 'undefined') {
         state.draftQuery = { q: $('#draft-search').value.trim(), sort: $('#draft-sort').value, featured: $('#draft-featured').value }; loadDrafts(); return;
       }
       if (ev.target.closest('[data-bulk-apply]')) { runBulk(); return; }
+      if (ev.target.closest('[data-more-queue]')) { loadQueue(null, true); return; }
       const more = ev.target.closest('[data-load-more="drafts"]');
       if (more) { loadMoreDrafts(); return; }
       const row = ev.target.closest('.row');
